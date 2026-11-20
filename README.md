@@ -48,7 +48,7 @@ unchanged.
 Requires Go and a machine with a Bluetooth adapter (built and tested with BlueZ
 5.85). Any Linux box with BLE works — a server, a Raspberry Pi, a laptop.
 
-    go build -o hr-relay .
+    go build -ldflags "-X main.version=$(git rev-parse --short HEAD)" -o hr-relay .
 
 ## Usage
 
@@ -86,6 +86,37 @@ same way.
 Point it at your own strap with `-addr` (its MAC, from `bluetoothctl scan on`)
 or `-name` (its advertised-name prefix). The defaults are the COROS strap this
 was developed against.
+
+## LAN HTTP API (optional)
+
+The phone can also read the heart rate over Wi-Fi instead of the BLE hop
+(which Chrome on Android drops after tens of seconds). Disabled by default;
+enable it with an explicit LAN listen address:
+
+    HR_RELAY_HTTP_TOKEN='pick-a-long-random-secret' \
+      ./hr-relay -http 192.168.1.5:8080 -http-origin https://your.app.origin
+
+| flag / env | meaning |
+|---|---|
+| `-http` | listen address; must name a specific LAN interface (refuses `0.0.0.0` unless `-allow-any-bind`) |
+| `-http-origin` | the exact origin of the web app allowed by CORS |
+| `HR_RELAY_HTTP_TOKEN` | required bearer token; never logged |
+
+One read-only endpoint:
+
+    curl -H "Authorization: Bearer $TOKEN" http://192.168.1.5:8080/api/v1/hr
+
+    {"relayId":"3f9c1a2b","version":"3154391","sensorConnected":true,
+     "bpm":104,"sampleSeq":1234,"sampleAgeMs":250,
+     "forwardErrors":0,"lastForwardOkMs":120}
+
+`sampleSeq` increments on every upstream measurement (the client dedupes on
+it); `relayId` changes when the process restarts so a client can reset its
+dedupe; `bpm`/`sampleAgeMs` are `null` before the first sample;
+`sensorConnected` reflects the strap subscription, not just the ACL.
+walkpadspeed polls this once per second ("Connect over Wi-Fi" on the
+Connections view). Keep the listener on the LAN only — never port-forward or
+publish it to the internet.
 
 ## Service
 

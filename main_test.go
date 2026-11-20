@@ -1,0 +1,201 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func newTestRelay() *relay {
+	return &relay{lastBeat: time.Now()}
+}
+
+func feed(r *relay, bpm byte) {
+	r.onSensorData([]byte{0x00, bpm})
+}
+
+func TestSnapshotFresh(t *testing.T) {
+	r := newTestRelay()
+	r.mu.Lock()
+	r.sensorConnected = true
+	r.mu.Unlock()
+	feed(r, 104)
+
+	snap := r.snapshot("abcd1234")
+	if !snap.SensorConnected {
+		t.Error("sensorConnected should be true")
+	}
+	if snap.BPM == nil || *snap.BPM != 104 {
+		t.Errorf("bpm = %v, want 104", snap.BPM)
+	}
+	if snap.SampleSeq != 1 {
+		t.Errorf("sampleSeq = %d, want 1", snap.SampleSeq)
+	}
+	if snap.SampleAgeMs == nil || *snap.SampleAgeMs > 1000 {
+		t.Errorf("sampleAgeMs = %v, want fresh", snap.SampleAgeMs)
+	}
+	if snap.RelayId != "abcd1234" {
+		t.Errorf("relayId = %q", snap.RelayId)
+	}
+}
+
+func TestSnapshotNoSample(t *testing.T) {
+	snap := newTestRelay().snapshot("id")
+	if snap.BPM != nil || snap.SampleAgeMs != nil {
+		t.Errorf("bpm/sampleAgeMs must be null before the first sample, got %v/%v", snap.BPM, snap.SampleAgeMs)
+	}
+	if snap.SampleSeq != 0 {
+		t.Errorf("sampleSeq = %d, want 0", snap.SampleSeq)
+	}
+}
+
+func TestSnapshotStale(t *testing.T) {
+	r := newTestRelay()
+	feed(r, 80)
+	r.mu.Lock()
+	r.lastBeat = time.Now().Add(-10 * time.Second)
+	r.mu.Unlock()
+	snap := r.snapshot("id")
+	if snap.SampleAgeMs == nil || *snap.SampleAgeMs < 9000 {
+		t.Errorf("sampleAgeMs = %v, want ~10000", snap.SampleAgeMs)
+	}
+}
+
+func TestSeqMonotonicOnRepeatedBpm(t *testing.T) {
+	r := newTestRelay()
+	feed(r, 80)
+	feed(r, 80)
+	feed(r, 80)
+	if got := r.snapshot("id").SampleSeq; got != 3 {
+		t.Errorf("sampleSeq = %d, want 3 (must count every measurement)", got)
+	}
+}
+
+func TestForwardErrorsCounted(t *testing.T) {
+	r := newTestRelay()
+	r.mu.Lock()
+	r.forwardErrors = 2
+	r.mu.Unlock()
+	if got := r.snapshot("id").ForwardErrors; got != 2 {
+		t.Errorf("forwardErrors = %d, want 2", got)
+	}
+}
+
+func newTestHandler(t *testing.T) (http.Handler, *relay) {
+	t.Helper()
+	r := newTestRelay()
+	cfg := &httpConfig{addr: "127.0.0.1:0", origin: "https://app.example", token: "sekret"}
+	return hrHandler(r, cfg, "abcd1234"), r
+}
+
+func doReq(h http.Handler, method string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "/api/v1/hr", nil)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+var auth = map[string]string{"Authorization": "Bearer sekret"}
+
+func TestHandlerFreshJSON(t *testing.T) {
+	h, r := newTestHandler(t)
+	r.mu.Lock()
+	r.sensorConnected = true
+	r.mu.Unlock()
+	feed(r, 97)
+
+	rec := doReq(h, "GET", auth)
+	if rec.Code != 200 {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var snap hrSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("bad JSON: %v", err)
+	}
+	if snap.BPM == nil || *snap.BPM != 97 || snap.SampleSeq != 1 || snap.RelayId != "abcd1234" {
+		t.Errorf("snapshot = %+v", snap)
+	}
+}
+
+func TestHandlerAuth(t *testing.T) {
+	h, _ := newTestHandler(t)
+	if rec := doReq(h, "GET", nil); rec.Code != 401 {
+		t.Errorf("no token: status = %d, want 401", rec.Code)
+	}
+	if rec := doReq(h, "GET", map[string]string{"Authorization": "Bearer wrong-token"}); rec.Code != 401 {
+		t.Errorf("wrong token: status = %d, want 401", rec.Code)
+	}
+}
+
+func TestHandlerCORS(t *testing.T) {
+	h, _ := newTestHandler(t)
+	rec := doReq(h, "OPTIONS", map[string]string{
+		"Origin":                        "https://app.example",
+		"Access-Control-Request-Method": "GET",
+	})
+	if rec.Code != 204 {
+		t.Fatalf("OPTIONS status = %d, want 204", rec.Code)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
+		t.Errorf("ACAO = %q", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Authorization") {
+		t.Errorf("ACAH = %q", got)
+	}
+
+	rec = doReq(h, "GET", map[string]string{"Origin": "https://evil.example"})
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("wrong origin must get no ACAO, got %q", got)
+	}
+}
+
+func TestHandlerMethod(t *testing.T) {
+	h, _ := newTestHandler(t)
+	if rec := doReq(h, "POST", auth); rec.Code != 405 {
+		t.Errorf("POST status = %d, want 405", rec.Code)
+	}
+}
+
+func TestConfigDisabledByDefault(t *testing.T) {
+	cfg, err := loadHTTPConfig()
+	if err != nil || cfg != nil {
+		t.Errorf("empty -http must disable, got cfg=%v err=%v", cfg, err)
+	}
+}
+
+func TestConfigValidation(t *testing.T) {
+	oldAddr, oldOrigin, oldToken := *httpAddr, *httpOrigin, os.Getenv("HR_RELAY_HTTP_TOKEN")
+	defer func() {
+		*httpAddr, *httpOrigin = oldAddr, oldOrigin
+		os.Setenv("HR_RELAY_HTTP_TOKEN", oldToken)
+	}()
+
+	*httpAddr = "0.0.0.0:8080"
+	os.Unsetenv("HR_RELAY_HTTP_TOKEN")
+	if _, err := loadHTTPConfig(); err == nil || !strings.Contains(err.Error(), "explicit LAN address") {
+		t.Errorf("all-interfaces bind must be refused, got %v", err)
+	}
+
+	*httpAddr = "192.168.1.5:8080"
+	if _, err := loadHTTPConfig(); err == nil || !strings.Contains(err.Error(), "HR_RELAY_HTTP_TOKEN") {
+		t.Errorf("missing token must fail, got %v", err)
+	}
+
+	os.Setenv("HR_RELAY_HTTP_TOKEN", "sekret")
+	if _, err := loadHTTPConfig(); err == nil || !strings.Contains(err.Error(), "http-origin") {
+		t.Errorf("missing origin must fail, got %v", err)
+	}
+
+	*httpOrigin = "https://app.example"
+	cfg, err := loadHTTPConfig()
+	if err != nil || cfg == nil || cfg.addr != "192.168.1.5:8080" {
+		t.Errorf("valid config rejected: cfg=%v err=%v", cfg, err)
+	}
+}

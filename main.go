@@ -68,12 +68,39 @@ func parseBPM(data []byte) int {
 }
 
 type relay struct {
-	mu            sync.Mutex
-	hrm           *bluetooth.Characteristic // server-side characteristic to notify
-	lastBeat      time.Time
-	lastBPM       int
-	forwardErrors int
-	progress      func() // fed to the watchdog on every sensor beat
+	mu              sync.Mutex
+	hrm             *bluetooth.Characteristic // server-side characteristic to notify
+	lastBeat        time.Time
+	lastBPM         int
+	sampleSeq       uint64 // increments on every upstream measurement
+	sensorConnected bool   // true only while the subscribe/forward session is live
+	lastForwardOk   time.Time
+	forwardErrors   int
+	progress        func() // fed to the watchdog on every sensor beat
+}
+
+// snapshot copies the relay state for the HTTP API under the mutex.
+func (r *relay) snapshot(relayId string) hrSnapshot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	snap := hrSnapshot{
+		RelayId:         relayId,
+		Version:         version,
+		SensorConnected: r.sensorConnected,
+		SampleSeq:       r.sampleSeq,
+		ForwardErrors:   r.forwardErrors,
+	}
+	if r.sampleSeq > 0 {
+		bpm := r.lastBPM
+		age := time.Since(r.lastBeat).Milliseconds()
+		snap.BPM = &bpm
+		snap.SampleAgeMs = &age
+	}
+	if !r.lastForwardOk.IsZero() {
+		age := time.Since(r.lastForwardOk).Milliseconds()
+		snap.LastForwardOkMs = &age
+	}
+	return snap
 }
 
 // onSensorData forwards one measurement to all connected clients (the
@@ -81,6 +108,7 @@ type relay struct {
 func (r *relay) onSensorData(data []byte) {
 	r.mu.Lock()
 	r.lastBeat = time.Now()
+	r.sampleSeq++
 	bpm := parseBPM(data)
 	changed := bpm != r.lastBPM
 	r.lastBPM = bpm
@@ -104,6 +132,10 @@ func (r *relay) onSensorData(data []byte) {
 			n := r.forwardErrors
 			r.mu.Unlock()
 			log.Printf("forwarding to clients failed (%d total): %v", n, err)
+		} else {
+			r.mu.Lock()
+			r.lastForwardOk = time.Now()
+			r.mu.Unlock()
 		}
 	}
 }
@@ -212,6 +244,9 @@ func (r *relay) forward(dev bluetooth.Device, char bluetooth.DeviceCharacteristi
 	}); err != nil {
 		return fmt.Errorf("subscribe: %w", err)
 	}
+	r.mu.Lock()
+	r.sensorConnected = true
+	r.mu.Unlock()
 	log.Printf("subscribed to sensor heart-rate notifications")
 
 	for {
@@ -291,6 +326,14 @@ func main() {
 	r.startAdvertising()
 	r.startPeripheral()
 
+	httpCfg, err := loadHTTPConfig()
+	if err != nil {
+		log.Fatalf("HTTP config: %v", err)
+	}
+	if httpCfg != nil {
+		startHTTP(r, httpCfg, newRelayId())
+	}
+
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -356,6 +399,9 @@ func main() {
 		if err := r.forward(dev, char); err != nil {
 			log.Printf("sensor link lost: %v — reconnecting", err)
 		}
+		r.mu.Lock()
+		r.sensorConnected = false
+		r.mu.Unlock()
 		dev.Disconnect()
 		time.Sleep(time.Duration(*retrySecs) * time.Second)
 	}
