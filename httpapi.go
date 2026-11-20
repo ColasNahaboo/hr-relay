@@ -26,7 +26,7 @@ var (
 	httpAddr = flag.String("http", "",
 		"enable the LAN HR API on this explicit listen address (e.g. 192.168.1.5:8080); empty disables it")
 	httpOrigin = flag.String("http-origin", "",
-		"exact app origin allowed by CORS (e.g. https://example.org); required with -http")
+		"comma-separated app origins allowed by CORS (e.g. https://example.org); empty echoes the requesting origin (token still required)")
 	allowAnyBind = flag.Bool("allow-any-bind", false,
 		"permit -http to bind all interfaces (reviewed operator decision only)")
 )
@@ -53,10 +53,30 @@ func loadHTTPConfig() (*httpConfig, error) {
 	if token == "" {
 		return nil, errors.New("-http requires HR_RELAY_HTTP_TOKEN to be set")
 	}
-	if *httpOrigin == "" {
-		return nil, errors.New("-http requires -http-origin (exact app origin)")
-	}
+	// Empty origin: echo the requesting origin. The bearer token is the real
+	// gate; CORS only stops other *pages* the user happens to have open from
+	// reading the feed, and a browser never sends a cross-origin header the
+	// user did not originate. Needed when the app's own origin is dynamic
+	// (served from a LAN box whose IP changes).
 	return &httpConfig{addr: *httpAddr, origin: *httpOrigin, token: token}, nil
+}
+
+// allowOrigin returns the Access-Control-Allow-Origin value for req, or ""
+// when the request's origin is not allowed.
+func (c *httpConfig) allowOrigin(req *http.Request) string {
+	origin := req.Header.Get("Origin")
+	if origin == "" {
+		return ""
+	}
+	if c.origin == "" {
+		return origin
+	}
+	for _, o := range strings.Split(c.origin, ",") {
+		if strings.TrimSpace(o) == origin {
+			return origin
+		}
+	}
+	return ""
 }
 
 // newRelayId returns a random id, unique per process, so a client can tell a
@@ -89,8 +109,8 @@ type hrSnapshot struct {
 func hrHandler(r *relay, cfg *httpConfig, relayId string) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Vary", "Origin")
-		if req.Header.Get("Origin") == cfg.origin {
-			w.Header().Set("Access-Control-Allow-Origin", cfg.origin)
+		if allow := cfg.allowOrigin(req); allow != "" {
+			w.Header().Set("Access-Control-Allow-Origin", allow)
 		}
 		switch req.Method {
 		case http.MethodOptions:

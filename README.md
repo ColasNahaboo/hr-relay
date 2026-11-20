@@ -99,7 +99,7 @@ enable it with an explicit LAN listen address:
 | flag / env | meaning |
 |---|---|
 | `-http` | listen address; must name a specific LAN interface (refuses `0.0.0.0` unless `-allow-any-bind`) |
-| `-http-origin` | the exact origin of the web app allowed by CORS |
+| `-http-origin` | optional comma-separated list of app origins allowed by CORS; when empty the requesting origin is echoed (the bearer token is the real gate — CORS only stops other open pages from reading the feed). Set it when you want to pin the app origin. |
 | `HR_RELAY_HTTP_TOKEN` | required bearer token; never logged |
 
 One read-only endpoint:

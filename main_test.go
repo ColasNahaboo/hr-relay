@@ -189,13 +189,46 @@ func TestConfigValidation(t *testing.T) {
 	}
 
 	os.Setenv("HR_RELAY_HTTP_TOKEN", "sekret")
-	if _, err := loadHTTPConfig(); err == nil || !strings.Contains(err.Error(), "http-origin") {
-		t.Errorf("missing origin must fail, got %v", err)
-	}
-
-	*httpOrigin = "https://app.example"
 	cfg, err := loadHTTPConfig()
 	if err != nil || cfg == nil || cfg.addr != "192.168.1.5:8080" {
-		t.Errorf("valid config rejected: cfg=%v err=%v", cfg, err)
+		t.Errorf("empty origin (echo mode) must be accepted: cfg=%v err=%v", cfg, err)
+	}
+
+	*httpOrigin = "https://app.example, https://alt.example"
+	cfg, err = loadHTTPConfig()
+	if err != nil || cfg == nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	if cfg.allowOrigin(httptest.NewRequest("GET", "/", nil)) != "" {
+		t.Error("origin-less request must get no ACAO")
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("Origin", "https://alt.example")
+	if cfg.allowOrigin(r) != "https://alt.example" {
+		t.Errorf("listed origin must be echoed, got %q", cfg.allowOrigin(r))
+	}
+	r.Header.Set("Origin", "https://evil.example")
+	if cfg.allowOrigin(r) != "" {
+		t.Error("unlisted origin must get no ACAO")
+	}
+}
+
+func TestConfigEchoOrigin(t *testing.T) {
+	oldAddr, oldOrigin, oldToken := *httpAddr, *httpOrigin, os.Getenv("HR_RELAY_HTTP_TOKEN")
+	defer func() {
+		*httpAddr, *httpOrigin = oldAddr, oldOrigin
+		os.Setenv("HR_RELAY_HTTP_TOKEN", oldToken)
+	}()
+	*httpAddr = "192.168.1.5:8080"
+	*httpOrigin = ""
+	os.Setenv("HR_RELAY_HTTP_TOKEN", "sekret")
+	cfg, err := loadHTTPConfig()
+	if err != nil || cfg == nil {
+		t.Fatalf("echo mode rejected: %v", err)
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("Origin", "https://any.lan.origin")
+	if cfg.allowOrigin(r) != "https://any.lan.origin" {
+		t.Errorf("echo mode must echo any origin, got %q", cfg.allowOrigin(r))
 	}
 }
