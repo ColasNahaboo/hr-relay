@@ -79,7 +79,8 @@ same way.
 | `-name` | `COROS HEART RATE` | sensor advertised-name prefix (used when `-addr` is empty) |
 | `-advertise-name` | `HR RELAY` | name shown in the phone's device chooser |
 | `-retry-secs` | `5` | seconds between sensor reconnect attempts |
-| `-stale-secs` | `60` | drop the sensor link after this long without data (0 disables) |
+| `-stale-secs` | `300` | drop the sensor link after this long without data (0 disables) |
+| `-watchdog-secs` | `600` | exit (systemd restarts the process) after this long with no scan result *and* no scan restart — the only escape from a wedged non-cancellable BlueZ scan (0 disables) |
 | `-debug` | off | log every raw heart-rate notification |
 
 Point it at your own strap with `-addr` (its MAC, from `bluetoothctl scan on`)

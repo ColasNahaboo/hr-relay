@@ -39,8 +39,10 @@ var (
 	advName = flag.String("advertise-name", "HR RELAY",
 		"name shown in the phone's device chooser")
 	retrySecs = flag.Int("retry-secs", 5, "seconds between sensor reconnect attempts")
-	staleSecs = flag.Int("stale-secs", 60,
+	staleSecs = flag.Int("stale-secs", 300,
 		"drop the sensor link after this long without data (0 disables)")
+	watchdogSecs = flag.Int("watchdog-secs", 600,
+		"exit (systemd restarts us) after this long with no scan result while disconnected (0 disables)")
 	debug = flag.Bool("debug", false, "log every heart-rate notification")
 )
 
@@ -66,10 +68,12 @@ func parseBPM(data []byte) int {
 }
 
 type relay struct {
-	mu       sync.Mutex
-	hrm      *bluetooth.Characteristic // server-side characteristic to notify
-	lastBeat time.Time
-	lastBPM  int
+	mu            sync.Mutex
+	hrm           *bluetooth.Characteristic // server-side characteristic to notify
+	lastBeat      time.Time
+	lastBPM       int
+	forwardErrors int
+	progress      func() // fed to the watchdog on every sensor beat
 }
 
 // onSensorData forwards one measurement to all connected clients (the
@@ -80,7 +84,12 @@ func (r *relay) onSensorData(data []byte) {
 	bpm := parseBPM(data)
 	changed := bpm != r.lastBPM
 	r.lastBPM = bpm
+	progress := r.progress
 	r.mu.Unlock()
+
+	if progress != nil {
+		progress() // a live strap keeps the watchdog happy even while scanning is idle
+	}
 
 	if changed {
 		log.Printf("HR %d bpm", bpm)
@@ -90,7 +99,11 @@ func (r *relay) onSensorData(data []byte) {
 	}
 	if r.hrm != nil {
 		if _, err := r.hrm.Write(data); err != nil {
-			log.Printf("forwarding to clients failed: %v", err)
+			r.mu.Lock()
+			r.forwardErrors++
+			n := r.forwardErrors
+			r.mu.Unlock()
+			log.Printf("forwarding to clients failed (%d total): %v", n, err)
 		}
 	}
 }
@@ -126,41 +139,38 @@ func (r *relay) startAdvertising() {
 	log.Printf("advertising as %q (heart-rate service 0x180D)", *advName)
 }
 
-// connectSensor scans until the strap is seen advertising, then connects and
-// resolves the Heart Rate Measurement characteristic.
-func (r *relay) connectSensor() (bluetooth.Device, bluetooth.DeviceCharacteristic, error) {
+// startScan starts one long-lived scan and never stops it. The BlueZ
+// adapter.Scan call is not cancellable: the old per-attempt scan stopped on a
+// timeout, the next Scan then raced the still-live previous one and failed
+// with "Operation already in progress" forever (observed: 1140 retries and a
+// 6 h stall on 2026-11-20). Scanning continuously removes the race entirely;
+// matching advertisements are pushed to the returned channel.
+func startScan(progress, scanStart func()) chan bluetooth.ScanResult {
+	results := make(chan bluetooth.ScanResult, 16)
+	go func() {
+		for {
+			scanStart()
+			err := adapter.Scan(func(a *bluetooth.Adapter, res bluetooth.ScanResult) {
+				progress() // any advertisement proves the scan loop is alive
+				select {
+				case results <- res:
+				default:
+				}
+			})
+			log.Printf("scan ended: %v — restarting scan in %ds", err, *retrySecs)
+			time.Sleep(time.Duration(*retrySecs) * time.Second)
+		}
+	}()
+	return results
+}
+
+// resolveSensor connects to a seen advertisement and resolves the Heart Rate
+// Measurement characteristic.
+func resolveSensor(res bluetooth.ScanResult) (bluetooth.Device, bluetooth.DeviceCharacteristic, error) {
 	fail := func(err error) (bluetooth.Device, bluetooth.DeviceCharacteristic, error) {
 		return bluetooth.Device{}, bluetooth.DeviceCharacteristic{}, err
 	}
 
-	results := make(chan bluetooth.ScanResult, 1)
-	var mu sync.Mutex
-	found := false
-
-	log.Printf("scanning for sensor (%s)...", sensorLabel())
-	if err := adapter.Scan(func(a *bluetooth.Adapter, res bluetooth.ScanResult) {
-		mu.Lock()
-		defer mu.Unlock()
-		if found || !matchSensor(res) {
-			return
-		}
-		found = true
-		a.StopScan()
-		select {
-		case results <- res:
-		default:
-		}
-	}); err != nil {
-		return fail(fmt.Errorf("scan: %w", err))
-	}
-
-	var res bluetooth.ScanResult
-	select {
-	case res = <-results:
-	case <-time.After(15 * time.Second):
-		adapter.StopScan()
-		return fail(fmt.Errorf("not advertising"))
-	}
 	log.Printf("sensor found: %s (%s, %d dBm)", res.LocalName(), res.Address.String(), res.RSSI)
 
 	dev, err := adapter.Connect(res.Address, bluetooth.ConnectionParams{})
@@ -252,11 +262,19 @@ func main() {
 	clients := map[string]bool{}
 	adapter.SetConnectionStateHandler(func(dev bluetooth.Device, state bluetooth.ConnectionState) {
 		addr := dev.Address.String()
+		if *strapAddr != "" && addr == strings.ToUpper(*strapAddr) {
+			// Our own central link to the strap — logging it as a "client"
+			// made strap ACLs indistinguishable from phone ACLs.
+			if !state.Connected {
+				log.Printf("sensor link lost (ACL): %s", addr)
+			}
+			return
+		}
 		clientMu.Lock()
 		defer clientMu.Unlock()
 		if state.Connected {
 			clients[addr] = true
-			log.Printf("client connected: %s", addr)
+			log.Printf("phone client connected: %s", addr)
 			return
 		}
 		if !clients[addr] {
@@ -267,7 +285,7 @@ func main() {
 		if state.Err != nil {
 			why = state.Err.Error()
 		}
-		log.Printf("client disconnected: %s (%s)", addr, why)
+		log.Printf("phone client disconnected: %s (%s)", addr, why)
 	})
 
 	r.startAdvertising()
@@ -281,11 +299,57 @@ func main() {
 		os.Exit(0)
 	}()
 
+	var progressMu sync.Mutex
+	lastProgress := time.Now()
+	lastScanStart := time.Now()
+	markProgress := func() {
+		progressMu.Lock()
+		lastProgress = time.Now()
+		progressMu.Unlock()
+	}
+	markScanStart := func() {
+		progressMu.Lock()
+		lastScanStart = time.Now()
+		progressMu.Unlock()
+	}
+	stalled := func() (time.Duration, time.Duration, bool) {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		return time.Since(lastProgress), time.Since(lastScanStart),
+			time.Since(lastProgress) > time.Duration(*watchdogSecs)*time.Second &&
+				time.Since(lastScanStart) > time.Duration(*watchdogSecs)*time.Second
+	}
+
+	r.mu.Lock()
+	r.progress = markProgress
+	r.mu.Unlock()
+
+	results := startScan(markProgress, markScanStart)
+
+	if *watchdogSecs > 0 {
+		go func() {
+			for {
+				time.Sleep(30 * time.Second)
+				// Only a scan that cannot even (re)start is a wedge: a
+				// healthy scan with a silent strap is normal (off-body).
+				if p, s, bad := stalled(); bad {
+					log.Fatalf("watchdog: no scan result for %s and no scan restart for %s — restarting process",
+						p.Round(time.Second), s.Round(time.Second))
+				}
+			}
+		}()
+	}
+
 	for {
-		dev, char, err := r.connectSensor()
+		res := <-results
+		markProgress()
+		if !matchSensor(res) {
+			continue
+		}
+
+		dev, char, err := resolveSensor(res)
 		if err != nil {
-			log.Printf("sensor not available: %v — retrying in %ds", err, *retrySecs)
-			time.Sleep(time.Duration(*retrySecs) * time.Second)
+			log.Printf("sensor not usable: %v — waiting for next advertisement", err)
 			continue
 		}
 		log.Printf("sensor connected: %s", dev.Address.String())
