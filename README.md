@@ -93,18 +93,22 @@ The phone can also read the heart rate over Wi-Fi instead of the BLE hop
 (which Chrome on Android drops after tens of seconds). Disabled by default;
 enable it with an explicit LAN listen address:
 
-    HR_RELAY_HTTP_TOKEN='pick-a-long-random-secret' \
-      ./hr-relay -http 192.168.1.5:8080 -http-origin https://your.app.origin
+    ./hr-relay -http 0.0.0.0:8080 -allow-any-bind
 
 | flag / env | meaning |
 |---|---|
-| `-http` | listen address; must name a specific LAN interface (refuses `0.0.0.0` unless `-allow-any-bind`) |
-| `-http-origin` | optional comma-separated list of app origins allowed by CORS; when empty the requesting origin is echoed (the bearer token is the real gate — CORS only stops other open pages from reading the feed). Set it when you want to pin the app origin. |
-| `HR_RELAY_HTTP_TOKEN` | required bearer token; never logged |
+| `-http` | listen address; must name a specific interface (refuses `0.0.0.0` unless `-allow-any-bind`) |
+| `-http-origin` | optional comma-separated list of app origins allowed by CORS; when empty the requesting origin is echoed |
+| `HR_RELAY_HTTP_TOKEN` | optional bearer token; when set, requests must carry it; never logged |
+
+Access control is by source address: only requests from the relay's own
+/24 subnets (or loopback) are served — anything else gets `403`. On a home
+LAN that is the natural boundary, so no token is required; set
+`HR_RELAY_HTTP_TOKEN` as an extra gate if the network is less trusted.
 
 One read-only endpoint:
 
-    curl -H "Authorization: Bearer $TOKEN" http://192.168.1.5:8080/api/v1/hr
+    curl http://192.168.1.5:8080/api/v1/hr
 
     {"relayId":"3f9c1a2b","version":"3154391","sensorConnected":true,
      "bpm":104,"sampleSeq":1234,"sampleAgeMs":250,
@@ -115,8 +119,8 @@ it); `relayId` changes when the process restarts so a client can reset its
 dedupe; `bpm`/`sampleAgeMs` are `null` before the first sample;
 `sensorConnected` reflects the strap subscription, not just the ACL.
 walkpadspeed polls this once per second ("Connect over Wi-Fi" on the
-Connections view). Keep the listener on the LAN only — never port-forward or
-publish it to the internet.
+Connections view). The /24 filter stops direct internet access, but never
+port-forward the listener anyway — the feed is unauthenticated by default.
 
 ## Service
 

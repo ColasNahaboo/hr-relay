@@ -2,8 +2,9 @@
 // walkpadspeed can poll the strap over Wi-Fi instead of the unreliable
 // phone-to-relay BLE hop (plans/001 + 002 in the walkpadspeed repo).
 //
-// Disabled unless -http is given an explicit listen address. Requires
-// HR_RELAY_HTTP_TOKEN and -http-origin. Never logs the token.
+// Disabled unless -http is given an explicit listen address. Access control:
+// only requests from the relay's own /24 subnets (or loopback) are served;
+// HR_RELAY_HTTP_TOKEN is an optional extra gate on top. Never logs the token.
 package main
 
 import (
@@ -24,18 +25,20 @@ import (
 
 var (
 	httpAddr = flag.String("http", "",
-		"enable the LAN HR API on this explicit listen address (e.g. 192.168.1.5:8080); empty disables it")
+		"enable the LAN HR API on this listen address (e.g. 0.0.0.0:8080); empty disables it")
 	httpOrigin = flag.String("http-origin", "",
-		"comma-separated app origins allowed by CORS (e.g. https://example.org); empty echoes the requesting origin (token still required)")
+		"comma-separated app origins allowed by CORS (e.g. https://example.org); empty echoes the requesting origin")
 	allowAnyBind = flag.Bool("allow-any-bind", false,
-		"permit -http to bind all interfaces (reviewed operator decision only)")
+		"permit -http to bind all interfaces (requests are still filtered to the relay's /24 subnets)")
 )
 
 // httpConfig is validated once at startup; the handler never re-reads flags.
+// lanFilter is injectable for tests; production uses the /24 source check.
 type httpConfig struct {
-	addr   string
-	origin string
-	token  string
+	addr      string
+	origin    string
+	token     string
+	lanFilter func(remoteAddr string) bool
 }
 
 func loadHTTPConfig() (*httpConfig, error) {
@@ -47,18 +50,72 @@ func loadHTTPConfig() (*httpConfig, error) {
 		return nil, fmt.Errorf("-http: %w", err)
 	}
 	if !*allowAnyBind && (host == "0.0.0.0" || host == "::" || host == "") {
-		return nil, errors.New("-http must name an explicit LAN address (refusing all-interfaces bind; use -allow-any-bind to override)")
+		return nil, errors.New("-http must name an explicit LAN address (use -allow-any-bind to bind all interfaces; the /24 source filter still applies)")
 	}
-	token := os.Getenv("HR_RELAY_HTTP_TOKEN")
-	if token == "" {
-		return nil, errors.New("-http requires HR_RELAY_HTTP_TOKEN to be set")
-	}
-	// Empty origin: echo the requesting origin. The bearer token is the real
+	// Empty origin: echo the requesting origin. The /24 source filter is the
 	// gate; CORS only stops other *pages* the user happens to have open from
-	// reading the feed, and a browser never sends a cross-origin header the
-	// user did not originate. Needed when the app's own origin is dynamic
-	// (served from a LAN box whose IP changes).
-	return &httpConfig{addr: *httpAddr, origin: *httpOrigin, token: token}, nil
+	// reading the feed. Needed when the app's own origin is dynamic (served
+	// from a LAN box whose IP changes).
+	token := os.Getenv("HR_RELAY_HTTP_TOKEN") // optional extra gate
+	return &httpConfig{
+		addr:      *httpAddr,
+		origin:    *httpOrigin,
+		token:     token,
+		lanFilter: func(ra string) bool { return sameLan(ra, lanSubnets()) },
+	}, nil
+}
+
+// lanSubnets returns the /24 network of every non-loopback IPv4 interface
+// address, plus loopback: the only sources the API serves.
+func lanSubnets() []*net.IPNet {
+	var nets []*net.IPNet
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nets
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, _ := iface.Addrs()
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipnet.IP.To4()
+			if v4 == nil || v4.IsLoopback() {
+				continue
+			}
+			_, subnet, err := net.ParseCIDR(fmt.Sprintf("%s/24", v4.String()))
+			if err == nil {
+				nets = append(nets, subnet)
+			}
+		}
+	}
+	return nets
+}
+
+// sameLan reports whether the request's source address is loopback or in one
+// of the relay's /24 subnets.
+func sameLan(remoteAddr string, nets []*net.IPNet) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // allowOrigin returns the Access-Control-Allow-Origin value for req, or ""
@@ -125,10 +182,16 @@ func hrHandler(r *relay, cfg *httpConfig, relayId string) http.HandlerFunc {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		got := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(cfg.token)) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if cfg.lanFilter != nil && !cfg.lanFilter(req.RemoteAddr) {
+			http.Error(w, "forbidden", http.StatusForbidden)
 			return
+		}
+		if cfg.token != "" {
+			got := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+			if subtle.ConstantTimeCompare([]byte(got), []byte(cfg.token)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 		}
 		snap := r.snapshot(relayId)
 		body, err := json.Marshal(snap)
@@ -154,10 +217,17 @@ func startHTTP(r *relay, cfg *httpConfig, relayId string) {
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	log.Printf("HR API listening on http://%s/api/v1/hr (origin %s)", cfg.addr, cfg.origin)
+	log.Printf("HR API listening on http://%s/api/v1/hr (LAN /24 filter, origins %s)", cfg.addr, originLabel(cfg.origin))
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("HTTP listener failed: %v", err)
 		}
 	}()
+}
+
+func originLabel(o string) string {
+	if o == "" {
+		return "echo"
+	}
+	return o
 }

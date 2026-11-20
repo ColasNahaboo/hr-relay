@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -88,7 +89,8 @@ func TestForwardErrorsCounted(t *testing.T) {
 func newTestHandler(t *testing.T) (http.Handler, *relay) {
 	t.Helper()
 	r := newTestRelay()
-	cfg := &httpConfig{addr: "127.0.0.1:0", origin: "https://app.example", token: "sekret"}
+	cfg := &httpConfig{addr: "127.0.0.1:0", origin: "https://app.example", token: "sekret",
+		lanFilter: func(string) bool { return true }}
 	return hrHandler(r, cfg, "abcd1234"), r
 }
 
@@ -184,12 +186,13 @@ func TestConfigValidation(t *testing.T) {
 	}
 
 	*httpAddr = "192.168.1.5:8080"
-	if _, err := loadHTTPConfig(); err == nil || !strings.Contains(err.Error(), "HR_RELAY_HTTP_TOKEN") {
-		t.Errorf("missing token must fail, got %v", err)
+	cfg, err := loadHTTPConfig()
+	if err != nil || cfg == nil || cfg.token != "" {
+		t.Errorf("missing token must be accepted (optional), got cfg=%v err=%v", cfg, err)
 	}
 
 	os.Setenv("HR_RELAY_HTTP_TOKEN", "sekret")
-	cfg, err := loadHTTPConfig()
+	cfg, err = loadHTTPConfig()
 	if err != nil || cfg == nil || cfg.addr != "192.168.1.5:8080" {
 		t.Errorf("empty origin (echo mode) must be accepted: cfg=%v err=%v", cfg, err)
 	}
@@ -230,5 +233,46 @@ func TestConfigEchoOrigin(t *testing.T) {
 	r.Header.Set("Origin", "https://any.lan.origin")
 	if cfg.allowOrigin(r) != "https://any.lan.origin" {
 		t.Errorf("echo mode must echo any origin, got %q", cfg.allowOrigin(r))
+	}
+}
+
+func TestSameLan(t *testing.T) {
+	_, subnet, _ := net.ParseCIDR("192.168.1.0/24")
+	nets := []*net.IPNet{subnet}
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"192.168.1.42:5555", true},
+		{"192.168.2.42:5555", false},
+		{"127.0.0.1:5555", true},
+		{"::1:5555", false}, // malformed, must not panic
+		{"10.0.0.5:1", false},
+	}
+	for _, c := range cases {
+		if got := sameLan(c.addr, nets); got != c.want {
+			t.Errorf("sameLan(%q) = %v, want %v", c.addr, got, c.want)
+		}
+	}
+}
+
+func TestHandlerLanFilter(t *testing.T) {
+	r := newTestRelay()
+	feed(r, 80)
+	cfg := &httpConfig{addr: "x", lanFilter: func(ra string) bool { return sameLan(ra, lanSubnets()) }}
+	h := hrHandler(r, cfg, "id")
+	rec := doReq(h, "GET", nil)
+	if rec.Code != 403 {
+		t.Errorf("non-LAN httptest source must get 403, got %d", rec.Code)
+	}
+}
+
+func TestHandlerNoToken(t *testing.T) {
+	r := newTestRelay()
+	feed(r, 80)
+	cfg := &httpConfig{addr: "x", lanFilter: func(string) bool { return true }}
+	h := hrHandler(r, cfg, "id")
+	if rec := doReq(h, "GET", nil); rec.Code != 200 {
+		t.Errorf("empty token config must accept unauthenticated requests, got %d", rec.Code)
 	}
 }
