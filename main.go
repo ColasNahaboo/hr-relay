@@ -29,6 +29,10 @@ import (
 	"tinygo.org/x/bluetooth"
 )
 
+// version is the release version, shown by -h and in the HTTP snapshot.
+// Override at build time with -ldflags "-X main.version=...".
+var version = "v1.2.0"
+
 var adapter = bluetooth.DefaultAdapter
 
 var (
@@ -42,7 +46,9 @@ var (
 	staleSecs = flag.Int("stale-secs", 300,
 		"drop the sensor link after this long without data (0 disables)")
 	watchdogSecs = flag.Int("watchdog-secs", 600,
-		"exit (systemd restarts us) after this long with no scan result while disconnected (0 disables)")
+		"re-arm the BLE scan after this long with no scan result (0 disables; the process exits only if re-arming fails)")
+	deepResetSecs = flag.Int("deep-reset-secs", 1200,
+		"power-cycle the Bluetooth adapter and restart after this long with no scan result while the HTTP API is being polled (0 disables)")
 	debug = flag.Bool("debug", false, "log every heart-rate notification")
 )
 
@@ -76,7 +82,33 @@ type relay struct {
 	sensorConnected bool   // true only while the subscribe/forward session is live
 	lastForwardOk   time.Time
 	forwardErrors   int
-	progress        func() // fed to the watchdog on every sensor beat
+	lastAPI         time.Time // last served HTTP request; see apiActiveWithin
+	progress        func()    // fed to the watchdog on every sensor beat
+}
+
+// noteAPI records that the HTTP feed was actually served. The watchdog only
+// performs a deep Bluetooth reset when somebody is polling: an idle relay in a
+// quiet room must not power-cycle the adapter forever.
+func (r *relay) noteAPI() {
+	r.mu.Lock()
+	r.lastAPI = time.Now()
+	r.mu.Unlock()
+}
+
+func (r *relay) apiActiveWithin(d time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.lastAPI.IsZero() && time.Since(r.lastAPI) <= d
+}
+
+// deepResetWanted reports whether the watchdog should power-cycle the
+// adapter: a long scan silence, somebody actually polling, and no live strap
+// subscription (a connected strap means the central link is fine).
+func deepResetWanted(silentFor time.Duration, deepResetSecs int, apiActive, sensorUp bool) bool {
+	if deepResetSecs <= 0 || !apiActive || sensorUp {
+		return false
+	}
+	return silentFor > time.Duration(deepResetSecs)*time.Second
 }
 
 // snapshot copies the relay state for the HTTP API under the mutex.
@@ -279,6 +311,12 @@ func sensorLabel() string {
 }
 
 func main() {
+	flag.Usage = func() {
+		out := flag.CommandLine.Output()
+		fmt.Fprintf(out, "hr-relay %s — BLE heart-rate relay\n\n", version)
+		fmt.Fprintf(out, "Usage: %s [flags]\n\n", os.Args[0])
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 	log.SetFlags(log.Ldate | log.Ltime)
 
@@ -369,15 +407,59 @@ func main() {
 
 	results := startScan(markProgress, markScanStart)
 
-	if *watchdogSecs > 0 {
+	if *watchdogSecs > 0 || *deepResetSecs > 0 {
 		go func() {
 			for {
 				time.Sleep(30 * time.Second)
-				// Only a scan that cannot even (re)start is a wedge: a
-				// healthy scan with a silent strap is normal (off-body).
-				if p, s, bad := stalled(); bad {
-					log.Fatalf("watchdog: no scan result for %s and no scan restart for %s — restarting process",
-						p.Round(time.Second), s.Round(time.Second))
+				p, s, bad := stalled()
+
+				// Deeper escape: a plain scan re-arm does not reset the
+				// controller's wedged LE state (observed 2026-11-28: the
+				// adapter reported "Discovering: yes" but delivered zero
+				// advertisements until Powered=false/true). Do that only when
+				// somebody is actively polling the feed and the strap link is
+				// down, so a quiet room does not churn the adapter forever.
+				r.mu.Lock()
+				sensorUp := r.sensorConnected
+				r.mu.Unlock()
+				if deepResetWanted(p, *deepResetSecs, r.apiActiveWithin(5*time.Minute), sensorUp) {
+					log.Printf("watchdog: no scan result for %s while the API is being polled — power-cycling the Bluetooth adapter",
+						p.Round(time.Second))
+					if err := powerCycleAdapter(); err != nil {
+						log.Printf("watchdog: adapter power-cycle failed: %v — will retry", err)
+						time.Sleep(time.Minute)
+						continue
+					}
+					log.Printf("watchdog: adapter power-cycled — restarting the process to re-register BLE")
+					os.Exit(1)
+				}
+
+				if *watchdogSecs <= 0 || !bad {
+					continue
+				}
+				// A quiet RF environment (strap off, no other BLE device
+				// around) is indistinguishable from a wedged scan by results
+				// alone. Re-arm the central scan instead of killing the
+				// process: the phone stays connected over Wi-Fi and BLE
+				// clients keep their advertisement the whole time. Only a
+				// scan that refuses to come back is fatal.
+				log.Printf("watchdog: no scan result for %s and no scan restart for %s — re-arming the scan",
+					p.Round(time.Second), s.Round(time.Second))
+				if err := adapter.StopScan(); err != nil {
+					log.Printf("watchdog: StopScan: %v (will retry on the next check)", err)
+					continue
+				}
+				rearmed := false
+				for i := 0; i < 30; i++ {
+					time.Sleep(time.Second)
+					if _, _, stillBad := stalled(); !stillBad {
+						log.Printf("watchdog: scan re-armed")
+						rearmed = true
+						break
+					}
+				}
+				if !rearmed {
+					log.Fatalf("watchdog: scan did not restart after re-arm — restarting process")
 				}
 			}
 		}()

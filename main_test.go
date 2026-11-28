@@ -76,6 +76,39 @@ func TestSeqMonotonicOnRepeatedBpm(t *testing.T) {
 	}
 }
 
+func TestDeepResetWanted(t *testing.T) {
+	cases := []struct {
+		name   string
+		silent time.Duration
+		secs   int
+		api    bool
+		sensor bool
+		want   bool
+	}{
+		{"disabled", time.Hour, 0, true, false, false},
+		{"below threshold", 5 * time.Minute, 1200, true, false, false},
+		{"idle API", time.Hour, 1200, false, false, false},
+		{"sensor link up", time.Hour, 1200, true, true, false},
+		{"trigger", time.Hour, 1200, true, false, true},
+	}
+	for _, c := range cases {
+		if got := deepResetWanted(c.silent, c.secs, c.api, c.sensor); got != c.want {
+			t.Errorf("%s: deepResetWanted = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestAPIActivity(t *testing.T) {
+	r := newTestRelay()
+	if r.apiActiveWithin(time.Minute) {
+		t.Error("API must be inactive before the first served request")
+	}
+	r.noteAPI()
+	if !r.apiActiveWithin(time.Minute) {
+		t.Error("API must be active after a served request")
+	}
+}
+
 func TestForwardErrorsCounted(t *testing.T) {
 	r := newTestRelay()
 	r.mu.Lock()
@@ -179,13 +212,13 @@ func TestConfigValidation(t *testing.T) {
 		os.Setenv("HR_RELAY_HTTP_TOKEN", oldToken)
 	}()
 
-	*httpAddr = "0.0.0.0:8080"
+	*httpAddr = "0.0.0.0:8890"
 	os.Unsetenv("HR_RELAY_HTTP_TOKEN")
 	if _, err := loadHTTPConfig(); err == nil || !strings.Contains(err.Error(), "explicit LAN address") {
 		t.Errorf("all-interfaces bind must be refused, got %v", err)
 	}
 
-	*httpAddr = "192.168.1.5:8080"
+	*httpAddr = "192.168.1.5:8890"
 	cfg, err := loadHTTPConfig()
 	if err != nil || cfg == nil || cfg.token != "" {
 		t.Errorf("missing token must be accepted (optional), got cfg=%v err=%v", cfg, err)
@@ -193,7 +226,7 @@ func TestConfigValidation(t *testing.T) {
 
 	os.Setenv("HR_RELAY_HTTP_TOKEN", "sekret")
 	cfg, err = loadHTTPConfig()
-	if err != nil || cfg == nil || cfg.addr != "192.168.1.5:8080" {
+	if err != nil || cfg == nil || cfg.addr != "192.168.1.5:8890" {
 		t.Errorf("empty origin (echo mode) must be accepted: cfg=%v err=%v", cfg, err)
 	}
 
@@ -222,7 +255,7 @@ func TestConfigEchoOrigin(t *testing.T) {
 		*httpAddr, *httpOrigin = oldAddr, oldOrigin
 		os.Setenv("HR_RELAY_HTTP_TOKEN", oldToken)
 	}()
-	*httpAddr = "192.168.1.5:8080"
+	*httpAddr = "192.168.1.5:8890"
 	*httpOrigin = ""
 	os.Setenv("HR_RELAY_HTTP_TOKEN", "sekret")
 	cfg, err := loadHTTPConfig()

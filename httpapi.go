@@ -20,12 +20,13 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
 var (
 	httpAddr = flag.String("http", "",
-		"enable the LAN HR API on this listen address (e.g. 0.0.0.0:8080); empty disables it")
+		"enable the LAN HR API on this listen address (e.g. 0.0.0.0:8890); empty disables it")
 	httpOrigin = flag.String("http-origin", "",
 		"comma-separated app origins allowed by CORS (e.g. https://example.org); empty echoes the requesting origin")
 	allowAnyBind = flag.Bool("allow-any-bind", false,
@@ -146,10 +147,6 @@ func newRelayId() string {
 	return hex.EncodeToString(b)
 }
 
-// version is stamped at build time:
-// go build -ldflags "-X main.version=$(git rev-parse --short HEAD)".
-var version = "dev"
-
 // hrSnapshot is the JSON body of GET /api/v1/hr.
 type hrSnapshot struct {
 	RelayId         string `json:"relayId"`
@@ -162,9 +159,75 @@ type hrSnapshot struct {
 	LastForwardOkMs *int64 `json:"lastForwardOkMs"`
 }
 
+// apiLog rate-limits request logging: walkpadspeed polls at 1 Hz, so one
+// journal line per request would bury the BLE events. The first request from
+// each client is always logged, then at most once per interval; rejections
+// (the phone on the wrong subnet, a missing token) are logged more eagerly.
+type apiLogState struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+var apiLog = &apiLogState{seen: map[string]time.Time{}}
+
+func (l *apiLogState) allow(key string, every time.Duration) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if t, ok := l.seen[key]; ok && now.Sub(t) < every {
+		return false
+	}
+	l.seen[key] = now
+	return true
+}
+
+func sourceIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return remoteAddr
+	}
+	return host
+}
+
+// statusWriter records the status code so the handler can log the outcome.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusWriter) WriteHeader(code int) {
+	if s.status == 0 {
+		s.status = code
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
 // hrHandler is the /api/v1/hr handler, factored out for tests.
 func hrHandler(r *relay, cfg *httpConfig, relayId string) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
+		rec := &statusWriter{ResponseWriter: w}
+		w = rec
+		defer func() {
+			if req.Method == http.MethodOptions {
+				return
+			}
+			status := rec.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			key := fmt.Sprintf("%s:%d", sourceIP(req.RemoteAddr), status)
+			if status == http.StatusOK {
+				if apiLog.allow("ok:"+key, 5*time.Minute) {
+					origin := req.Header.Get("Origin")
+					if origin == "" {
+						origin = "none"
+					}
+					log.Printf("HR API: serving %s for %s (origin %s)", req.RemoteAddr, req.Host, origin)
+				}
+			} else if apiLog.allow("err:"+key, time.Minute) {
+				log.Printf("HR API: %s %s from %s -> %d", req.Method, req.URL.Path, req.RemoteAddr, status)
+			}
+		}()
 		w.Header().Set("Vary", "Origin")
 		if allow := cfg.allowOrigin(req); allow != "" {
 			w.Header().Set("Access-Control-Allow-Origin", allow)
@@ -193,6 +256,7 @@ func hrHandler(r *relay, cfg *httpConfig, relayId string) http.HandlerFunc {
 				return
 			}
 		}
+		r.noteAPI()
 		snap := r.snapshot(relayId)
 		body, err := json.Marshal(snap)
 		if err != nil {

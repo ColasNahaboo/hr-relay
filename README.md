@@ -48,7 +48,11 @@ unchanged.
 Requires Go and a machine with a Bluetooth adapter (built and tested with BlueZ
 5.85). Any Linux box with BLE works — a server, a Raspberry Pi, a laptop.
 
-    go build -ldflags "-X main.version=$(git rev-parse --short HEAD)" -o hr-relay .
+    go build -o hr-relay .
+
+The release version lives in `main.go` (`version = "v1.2.0"`) and is shown by
+`hr-relay -h` and in the HTTP snapshot. Override it for a test build with
+`-ldflags "-X main.version=..."`.
 
 ## Usage
 
@@ -80,7 +84,8 @@ same way.
 | `-advertise-name` | `HR RELAY` | name shown in the phone's device chooser |
 | `-retry-secs` | `5` | seconds between sensor reconnect attempts |
 | `-stale-secs` | `300` | drop the sensor link after this long without data (0 disables) |
-| `-watchdog-secs` | `600` | exit (systemd restarts the process) after this long with no scan result *and* no scan restart — the only escape from a wedged non-cancellable BlueZ scan (0 disables) |
+| `-watchdog-secs` | `600` | re-arm the BLE scan after this long with no scan result; the process exits only if the scan cannot be re-armed (the last-resort escape from a wedged BlueZ scan). `0` disables |
+| `-deep-reset-secs` | `1200` | when the HTTP API is being polled and no advertisement has been seen for this long, power-cycle the Bluetooth adapter through BlueZ and restart (the escape from a controller-level wedge that a scan re-arm cannot fix). `0` disables |
 | `-debug` | off | log every raw heart-rate notification |
 
 Point it at your own strap with `-addr` (its MAC, from `bluetoothctl scan on`)
@@ -93,13 +98,17 @@ The phone can also read the heart rate over Wi-Fi instead of the BLE hop
 (which Chrome on Android drops after tens of seconds). Disabled by default;
 enable it with an explicit LAN listen address:
 
-    ./hr-relay -http 0.0.0.0:8080 -allow-any-bind
+    ./hr-relay -http 0.0.0.0:8890 -allow-any-bind
 
 | flag / env | meaning |
 |---|---|
 | `-http` | listen address; must name a specific interface (refuses `0.0.0.0` unless `-allow-any-bind`) |
 | `-http-origin` | optional comma-separated list of app origins allowed by CORS; when empty the requesting origin is echoed |
 | `HR_RELAY_HTTP_TOKEN` | optional bearer token; when set, requests must carry it; never logged |
+
+The examples, the systemd unit and the walkpadspeed client all use port
+**8890**. It is not assigned to any common service; 8080 was dropped because
+half the development servers in existence default to it.
 
 Access control is by source address: only requests from the relay's own
 /24 subnets (or loopback) are served — anything else gets `403`. On a home
@@ -108,9 +117,9 @@ LAN that is the natural boundary, so no token is required; set
 
 One read-only endpoint:
 
-    curl http://192.168.1.5:8080/api/v1/hr
+    curl http://192.168.1.5:8890/api/v1/hr
 
-    {"relayId":"3f9c1a2b","version":"3154391","sensorConnected":true,
+    {"relayId":"3f9c1a2b","version":"v1.2.0","sensorConnected":true,
      "bpm":104,"sampleSeq":1234,"sampleAgeMs":250,
      "forwardErrors":0,"lastForwardOkMs":120}
 
@@ -121,6 +130,36 @@ dedupe; `bpm`/`sampleAgeMs` are `null` before the first sample;
 walkpadspeed polls this once per second ("Connect over Wi-Fi" on the
 Connections view). The /24 filter stops direct internet access, but never
 port-forward the listener anyway — the feed is unauthenticated by default.
+
+The relay logs rejected requests (with status and source address) and the
+first successful request from each client, then throttles success lines to
+one per five minutes so a 1 Hz poll does not flood the journal:
+
+    journalctl --user -u hr-relay -f
+
+### Phone cannot reach the API
+
+The service being `active` only proves the process runs; a phone can be
+blocked before its first request reaches the relay. Check in this order:
+
+1. **Open the API directly on the phone**: `http://<relay-ip>:8890/api/v1/hr`.
+   - JSON returned: network, Android and relay are fine; the remaining gate is
+     the page's Local Network Access permission (next item).
+   - `ERR_LOCAL_NETWORK_PERMISSION_MISSING`: Android itself blocked Chrome.
+     Settings → Apps → Chrome → Permissions → Nearby devices → **Allow**.
+   - Timeout: the phone is on another network/VLAN, or a VPN is capturing LAN
+     traffic (disable it or allow local network access).
+2. **Local Network Access** (Chrome/Edge 142+): an HTTPS page such as
+   walkpad.fr may only read an `http://` LAN address after the "Look for and
+   connect to any device on your local network" prompt is allowed, and the
+   first fetch must come from the click. If it was denied, open the site
+   controls (lock icon) → Permissions → Local network → **Allow**, reload,
+   then reconnect.
+3. **Use the IP, not a short name**: a phone using Private DNS may resolve
+   `colas` at the ISP instead of the router. `10.0.0.2` always works.
+4. **Same /24**: the API serves only sources in the relay's own /24 subnets.
+   A phone on a guest VLAN gets `403`, visible in the journal as
+   `HR API: ... -> 403`.
 
 ## Service
 
@@ -134,7 +173,20 @@ the relay (recommended when the direct path is broken), run it permanently:
 
 It needs no login session to stay up (systemd user lingering), and it survives
 the strap sleeping: it keeps advertising and re-acquires the strap whenever it
-wakes up.
+wakes up. A quiet RF environment (strap off, no other BLE device around) no
+longer restarts the process every ten minutes: the watchdog re-arms the BLE
+scan and leaves the HTTP API and the advertisement running. It exits only if
+the scan cannot be re-armed at all.
+
+Some controller states are deeper than that (BlueZ says `Discovering: yes` but
+delivers no advertisements at all, often with
+`Bluetooth: hci0: Unexpected advertising set terminated event` in the kernel
+log). When the app is actively polling and no advertisement has been seen for
+`-deep-reset-secs`, the relay power-cycles the adapter through BlueZ and exits
+so systemd re-registers the BLE service. This uses BlueZ's polkit permission
+for the local user — it needs no root and no sudo rule. If a stricter policy
+denies the property change, the log says `adapter power-cycle failed` and the
+HTTP feed stays up.
 
 ### Surviving suspend/resume
 
@@ -250,3 +302,12 @@ This repository is developed by me, a human hobbyist in my personal time in clos
 
 MIT License - (c) 2026 Colas Nahaboo.
 In a nutshell: do whatever you want with this, credit me if you please, but expect no warranty.
+
+## History
+
+- **v1.2.0** — fixed the wedged Bluetooth adapter/scan state: the relay
+  re-arms the scan and, while the API is being polled, power-cycles the
+  adapter automatically. The HTTP API moved to port 8890.
+- **v1.1.0** — added the optional LAN HTTP snapshot API.
+- **v1.0.0** — initial release: strap over BLE, re-advertised to the phone as
+  a standard heart-rate belt.
